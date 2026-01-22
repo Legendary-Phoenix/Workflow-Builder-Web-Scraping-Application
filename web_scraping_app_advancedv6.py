@@ -1,0 +1,2291 @@
+"""
+scraper_workflow_app_v9.0.py
+Single-file Tkinter web scraping workflow builder (v9.0 - Data Identification)
+
+Changes from v8.0:
+- Data Field Structure (`make_data_field_default`):
+  - Added new keys for "Data Identification" (to extract data *from within* a found element):
+    - `data_line_index`: For extracting a specific line of text.
+    - `data_relative_start`: HTML structure to start extracting text *after*.
+    - `data_relative_end`: HTML structure to stop extracting text *before*.
+    - `data_extraction_regex`: Regex patterns to *extract* matching text (e.g., a phone number).
+
+- Scraper Engine (`extract_field_value`):
+  - Reworked the function into two main stages:
+    1. **Element Identification:** Uses the *existing* logic (selector, index, regex_patterns, relative_start, relative_end) to find the target HTML element.
+    2. **Data Identification (New):** Applies the new `data_` parameters to the text/HTML content of the found element.
+  - The new logic processes in this order:
+    1. Tries `data_relative_start`/`data_relative_end` to find text nodes *between* these tags within the element.
+    2. If no spatial match, falls back to `element.get_text("\n")`.
+    3. Applies `data_line_index` if specified (and >= 0).
+    4. Applies `data_extraction_regex` to the resulting text to get the final value.
+    5. If no "Data Identification" features are used, it returns the element's full text as before.
+
+- UI (`_open_field_editor`):
+  - Renamed `Advanced Extraction` to `Advanced Matching`.
+  - Restructured the field editor popup into two main sections:
+    1. **Data Field Element Identification**: Contains all the *existing* controls for *finding* the element (Base Selector, Advanced Matching).
+    2. **Data Identification**: A new section containing the new features:
+       - **Data Spatial Awareness (Contextual Matching)**: UI for `data_line_index` and the new `data_relative_start`/`data_relative_end` editors.
+       - **Data Extraction Regex Pattern**: UI for the new `data_extraction_regex` list (up to 5 patterns).
+  - Increased popup window size to accommodate new features.
+
+- Workflow Loading (`_load_workflow`):
+  - Updated migration logic to add the new (empty) `data_` parameters to fields from old save files, ensuring compatibility.
+"""
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import json
+import os
+import threading
+import time
+import re
+from functools import partial
+
+# Scraping libraries
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.options import Options as ChromeOptions
+from selenium.webdriver.chrome.service import Service as ChromeService
+from selenium.webdriver.edge.options import Options as EdgeOptions
+from selenium.webdriver.edge.service import Service as EdgeService
+from bs4 import BeautifulSoup, NavigableString
+import pandas as pd
+import shutil
+
+# ---------- Constants ----------
+COMMON_TAGS = ["div", "li", "a", "button", "span", "p", "input", "strong", "section", "article", "tr", "td", "h1", "h2", "h3", "h4", "h5", "h6", "img"]
+
+ACTION_TYPES = [
+    "Loop Click",
+    "Load More Button",
+    "Extract HTML Data",
+    "Infinite Scroll",
+    "End Flag"
+]
+
+def get_direct_text_only(element):
+    """
+    Extract ONLY the direct text nodes of an element,
+    excluding text from child tags.
+    """
+    if element is None:
+        return ""
+    
+    text_parts = []
+    for child in element.children:
+        if isinstance(child, NavigableString):
+            text_parts.append(str(child).strip())
+    
+    return " ".join(filter(None, text_parts)).strip()
+
+# ---------- Helper function to recursively enable/disable widgets ----------
+def set_frame_state(frame, state):
+    """Recursively enable or disable all widgets in a frame.
+    state: 'normal' or 'disabled'
+    """
+    for child in frame.winfo_children():
+        widget_type = child.winfo_class()
+        try:
+            if widget_type in ('TFrame', 'Frame', 'TLabelframe', 'Labelframe'):
+                # Recursively handle nested frames
+                set_frame_state(child, state)
+            else:
+                child.configure(state=state)
+        except tk.TclError:
+            # Some widgets don't support state config, skip them
+            pass
+
+# ---------- Factories for action dicts ----------
+def make_html_structure_default(tag="div"):
+    """Return an HTML structure dict with tag, attributes list, and text filter."""
+    return {"tag": tag, "attributes": [], "text": ""}
+
+def make_loop_click_action():
+    return {
+        "type": "Loop Click",
+        "uniform": True,
+        "button_container": make_html_structure_default(""),
+        "button_structure": make_html_structure_default("button"),
+        "number_of_buttons": 10,
+        "button_list": [],
+        "wait_after_click": 1.0,
+        "go_back": False,
+        "child_indices": []
+    }
+
+def make_load_more_action():
+    return {
+        "type": "Load More Button",
+        "button_structure": make_html_structure_default("button"),
+        "max_attempts": 20,
+        "wait_after_click": 1.0
+    }
+
+def make_data_field_default(name="Field 1"):
+    """
+    Returns a default dictionary for a single data field,
+    including new data identification parameters.
+    """
+    return {
+        "name": name,
+        # --- Element Identification ---
+        "selector": make_html_structure_default(""),
+        "index": 0,
+        "regex_patterns": [],
+        "relative_start": make_html_structure_default(""),
+        "relative_end": make_html_structure_default(""),
+        # --- Data Identification (New) ---
+        "data_line_index": -1, # -1 means not used
+        "data_relative_start": make_html_structure_default(""),
+        "data_relative_end": make_html_structure_default(""),
+        "data_extraction_regex": []
+    }
+
+def make_extract_action():
+    return {
+        "type": "Extract HTML Data",
+        "container_unique": True,
+        "container": make_html_structure_default("div"),
+        "fields": [
+            # {"name": "Field 1", "selector": {...}, "index": 0, ...}
+        ],
+        "parent_container": make_html_structure_default(""),
+        "container_range_start": make_html_structure_default(""),
+        "container_range_end": make_html_structure_default("")
+    }
+
+def make_infinite_scroll_action():
+    return {
+        "type": "Infinite Scroll",
+        "page_scroll": True,
+        "scroll_element": make_html_structure_default(""),
+        "scroll_step": 1000,
+        "pause_per_scroll": 1.0,
+        "max_scroll_attempts": 50
+    }
+
+def make_end_flag_action():
+    return {"type": "End Flag"}
+
+# ---------- Utilities for matching and extraction (same essence as v1) ----------
+def element_matches(soup_element, selector):
+    """Check tag, attributes and substring text match (case-insensitive)."""
+    if selector is None or soup_element is None:
+        return True
+    
+    # Handle NavigableString
+    if not hasattr(soup_element, 'name'):
+        return False
+        
+    tag = (selector.get("tag") or "").strip().lower()
+    if tag and soup_element.name != tag:
+        return False
+    attrs = selector.get("attributes", []) or []
+    for name, val in attrs:
+        name = (name or "").strip()
+        val = (val or "").strip()
+        if not name:
+            continue
+        if name not in soup_element.attrs:
+            return False
+        if val:
+            actual = soup_element.attrs.get(name)
+            if isinstance(actual, list):
+                if val not in actual and not any(val in str(a) for a in actual):
+                    return False
+            else:
+                if val not in str(actual):
+                    return False
+    text = (selector.get("text") or "").strip()
+    if text:
+        t = soup_element.get_text(" ", strip=True)
+        if text.lower() not in t.lower():
+            return False
+    return True
+
+def find_elements_by_structure(soup, structure):
+    """Find BS elements that match provided structure (tag + attributes + text)."""
+    tag = (structure.get("tag") or "").strip()
+    if not tag:
+        return []
+    candidates = soup.find_all(tag)
+    return [c for c in candidates if element_matches(c, structure)]
+
+def extract_field_value(container_soup, field_definition):
+    """
+    Extract text from an element in the container.
+    Stage 1: Find the element using selector, index, regex, and relative positioning.
+    Stage 2: Extract specific data from within the found element.
+    """
+    
+    # --- STAGE 1: ELEMENT IDENTIFICATION (Find the HTML element) ---
+    
+    selector = field_definition.get("selector", {})
+    tag = (selector.get("tag") or "").strip()
+
+    if not tag:
+        # No tag specified, just use the container itself as the element
+        found_element = container_soup
+    else:
+        # 1. Find all candidates by base selector
+        all_candidates = [
+            c for c in container_soup.find_all(tag)
+            if element_matches(c, selector)
+        ]
+        if not all_candidates:
+            return ""
+
+        # 2. Filter by Relative Positioning (if specified)
+        relative_start = field_definition.get("relative_start", {})
+        relative_end = field_definition.get("relative_end", {})
+        has_start = bool(relative_start.get("tag"))
+        has_end = bool(relative_end.get("tag"))
+
+        positioned_candidates = []
+        if not has_start and not has_end:
+            positioned_candidates = all_candidates
+        else:
+            all_descendants = list(container_soup.find_all(True))
+            start_idx = -1
+            end_idx = len(all_descendants)
+
+            if has_start:
+                for i, el in enumerate(all_descendants):
+                    if element_matches(el, relative_start):
+                        start_idx = i
+                        break 
+            
+            if has_end:
+                search_from = max(0, start_idx)
+                for i in range(search_from, len(all_descendants)):
+                    el = all_descendants[i]
+                    if element_matches(el, relative_end):
+                        end_idx = i
+                        break 
+            
+            for c in all_candidates:
+                try:
+                    c_idx = all_descendants.index(c)
+                    if start_idx < c_idx < end_idx:
+                        positioned_candidates.append(c)
+                except ValueError:
+                    continue
+        
+        if not positioned_candidates:
+            return ""
+
+        # 3. Filter by Regex (if specified)
+        regex_patterns = [p for p in field_definition.get("regex_patterns", []) if p]
+        final_candidates = []
+        if not regex_patterns:
+            final_candidates = positioned_candidates
+        else:
+            compiled_regexes = [re.compile(p) for p in regex_patterns]
+            for c in positioned_candidates:
+                text = c.get_text(" ", strip=True)
+                if any(r.search(text) for r in compiled_regexes):
+                    final_candidates.append(c)
+        
+        if not final_candidates:
+            return ""
+
+        # 4. Select by Index
+        index = field_definition.get("index", 0)
+        if index < len(final_candidates):
+            found_element = final_candidates[index]
+        else:
+            return "" # Index out of bounds
+
+    # --- STAGE 2: DATA IDENTIFICATION (Extract text *from within* the element) ---
+    
+    data_line_index = field_definition.get("data_line_index", -1)
+    data_rel_start = field_definition.get("data_relative_start", {})
+    data_rel_end = field_definition.get("data_relative_end", {})
+    data_regex = [p for p in field_definition.get("data_extraction_regex", []) if p]
+
+    has_spatial = bool(data_rel_start.get("tag"))
+    has_line = (data_line_index >= 0)
+    has_regex = bool(data_regex)
+
+    if not has_spatial and not has_line and not has_regex:
+        # No data identification rules, return DIRECT text only (no children)
+        return get_direct_text_only(found_element)
+
+    # --- Process Data Identification ---
+    
+    extracted_text = None
+
+    # 1. Apply Data Spatial Awareness (Relative Positioning *within* element)
+    if has_spatial:
+        start_el = None
+        if data_rel_start.get('tag'):
+            # Find first element matching start selector
+            start_el = found_element.find(lambda el: element_matches(el, data_rel_start))
+        
+        text_nodes = []
+        
+        if start_el:
+            # Start from the *next sibling* of the start element
+            current_node = start_el.next_sibling
+        else:
+            # No start element, start from the first child of the found_element
+            current_node = found_element.next
+        
+        while current_node:
+            # Check if we hit the end element
+            if data_rel_end.get('tag') and element_matches(current_node, data_rel_end):
+                break
+                
+            if isinstance(current_node, NavigableString):
+                text_nodes.append(str(current_node).strip())
+            
+            current_node = current_node.next_sibling
+
+        extracted_text = " ".join(filter(None, text_nodes)).strip()
+
+    # 2. If spatial wasn't used, get text for line indexing
+    if extracted_text is None:
+        extracted_text = get_direct_text_only(found_element)
+
+    # 3. Apply Line Index
+    if has_line:
+        lines = extracted_text.split('\n')
+        if data_line_index < len(lines):
+            extracted_text = lines[data_line_index].strip()
+        else:
+            extracted_text = "" # Line index out of bounds
+
+    # # 4. Apply Data Extraction Regex
+    # if has_regex:
+    #     compiled_regexes = [re.compile(p) for p in data_regex]
+    #     all_matches = []
+    #     for r in compiled_regexes:
+    #         matches = r.findall(extracted_text)
+    #         if matches:
+    #             # findall returns list of strings or list of tuples (if groups)
+    #             if isinstance(matches[0], tuple):
+    #                 all_matches.extend([" ".join(filter(None, m)) for m in matches])
+    #             else:
+    #                 all_matches.extend(matches)
+        
+    #     extracted_text = " ".join(all_matches).strip()
+
+    # return extracted_text.strip()
+    # 4. Apply Data Extraction Regex with Fallback to Original Text
+    if has_regex:
+        compiled_regexes = [re.compile(p) for p in data_regex]
+        for r in compiled_regexes:
+            matches = r.findall(extracted_text)
+            if matches:
+                # findall returns list of strings or list of tuples (if groups)
+                if isinstance(matches[0], tuple):
+                    extracted_text = " ".join([" ".join(filter(None, m)) for m in matches]).strip()
+                else:
+                    extracted_text = " ".join(matches).strip()
+                break  # Stop after first successful match
+        else:
+            # No matches from any regex — fallback to original text
+            extracted_text = extracted_text.strip()
+
+    return extracted_text.strip()
+
+
+# ---------- Workflow model ----------
+class Workflow:
+    def __init__(self):
+        self.actions = []
+        self.meta = {
+            "start_url": "",
+            "output_filename": "scraped_data",
+            "output_dir": os.getcwd(),
+            "output_format": "xlsx",
+            "browser_type": "chrome",  # chrome or edge
+            "browser_mode": "headless",
+            "page_ready_timeout": 5,
+            "deduplicate_data": True
+        }
+
+    def _fix_indices_after_remove(self, removed_idx):
+        """
+        Iterates over all Loop Click actions and adjusts their child_indices
+        to account for a removed action at removed_idx.
+        """
+        for parent in self.actions:
+            if parent.get("type") == "Loop Click":
+                old_indices = parent.get("child_indices", [])
+                new_indices = []
+                for child_idx in old_indices:
+                    if child_idx == removed_idx:
+                        continue  # This child was the one deleted
+                    elif child_idx > removed_idx:
+                        new_indices.append(child_idx - 1) # Shift index down
+                    else:
+                        new_indices.append(child_idx) # Unaffected
+                parent["child_indices"] = new_indices
+
+    def _fix_indices_after_add(self, added_idx):
+        """
+        Iterates over all Loop Click actions and adjusts their child_indices
+        to account for a new action added at added_idx.
+        """
+        for parent in self.actions:
+            if parent.get("type") == "Loop Click":
+                old_indices = parent.get("child_indices", [])
+                new_indices = []
+                for child_idx in old_indices:
+                    if child_idx >= added_idx:
+                        new_indices.append(child_idx + 1) # Shift index up
+                    else:
+                        new_indices.append(child_idx) # Unaffected
+                parent["child_indices"] = new_indices
+
+    def add_action(self, action, pos=None):
+        """
+        Adds an action at pos (or end) and fixes all child_indices.
+        Returns the actual index where the action was inserted.
+        """
+        if pos is None:
+            pos = len(self.actions)
+            self.actions.append(action)
+        else:
+            self.actions.insert(pos, action)
+        # Fix all indices *after* inserting
+        self._fix_indices_after_add(pos)
+        return pos # Return the actual insertion index
+
+    def remove_action_and_fix(self, idx):
+        """
+        Removes an action at idx and fixes all child_indices references.
+        """
+        if 0 <= idx < len(self.actions):
+            self.actions.pop(idx)
+            self._fix_indices_after_remove(idx)
+
+    def to_json(self):
+        return json.dumps({"meta": self.meta, "actions": self.actions}, indent=2, default=str)
+    def save_to_file(self, path):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(self.to_json())
+    def load_from_file(self, path):
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        self.meta = data.get("meta", self.meta)
+        self.actions = data.get("actions", self.actions)
+
+# ---------- Scraper engine (reused logic, unaffected by UI changes) ----------
+class ScraperEngine:
+    def __init__(self, workflow: Workflow, status_callback=None):
+        self.workflow = workflow
+        self.status_cb = status_callback or (lambda s: None)
+        self.driver = None
+        self.data_records = []
+        self.execution_log = []  # Store all log messages
+    def log(self, s):
+        print("[Scraper]", s)
+        self.execution_log.append(s)
+        self.status_cb(s)
+    def start_browser(self):
+        browser_type = self.workflow.meta.get("browser_type", "chrome").lower()
+        browser_mode = self.workflow.meta.get("browser_mode", "headless")
+        
+        self.log(f"Starting {browser_type} browser in {browser_mode} mode...")
+        
+        try:
+            if browser_type == "edge":
+                # Check if msedgedriver is in PATH
+                driver_path = shutil.which("msedgedriver") or shutil.which("msedgedriver.exe")
+                if not driver_path:
+                    raise FileNotFoundError(
+                        "msedgedriver.exe not found in PATH. "
+                        "Please add the Edge WebDriver to your system PATH or place it in the same directory as this script."
+                    )
+                
+                self.log(f"Using Edge driver from: {driver_path}")
+                
+                options = EdgeOptions()
+                if browser_mode == "headless":
+                    options.add_argument("--headless=new")
+                    options.add_argument("--disable-gpu")
+                options.add_argument("--no-sandbox")
+                options.add_argument("--disable-dev-shm-usage")
+                
+                # Use Service with driver path or let Selenium find it in PATH
+                try:
+                    service = EdgeService()  # Will use PATH
+                    self.driver = webdriver.Edge(service=service, options=options)
+                except Exception as e:
+                    # Fallback to explicit path
+                    service = EdgeService(executable_path=driver_path)
+                    self.driver = webdriver.Edge(service=service, options=options)
+                
+                self.log("Edge browser started successfully")
+                
+            else:  # default to chrome
+                # Check if chromedriver is in PATH
+                driver_path = shutil.which("chromedriver") or shutil.which("chromedriver.exe")
+                if not driver_path:
+                    raise FileNotFoundError(
+                        "chromedriver.exe not found in PATH. "
+                        "Please add the Chrome WebDriver to your system PATH or place it in the same directory as this script."
+                    )
+                
+                self.log(f"Using Chrome driver from: {driver_path}")
+                
+                options = ChromeOptions()
+                if browser_mode == "headless":
+                    options.add_argument("--headless=new")
+                    options.add_argument("--disable-gpu")
+                options.add_argument("--no-sandbox")
+                options.add_argument("--disable-dev-shm-usage")
+                
+                # Use Service with driver path or let Selenium find it in PATH
+                try:
+                    service = ChromeService()  # Will use PATH
+                    self.driver = webdriver.Chrome(service=service, options=options)
+                except Exception as e:
+                    # Fallback to explicit path
+                    service = ChromeService(executable_path=driver_path)
+                    self.driver = webdriver.Chrome(service=service, options=options)
+                
+                self.log("Chrome browser started successfully")
+            
+            timeout = max(1, int(self.workflow.meta.get("page_ready_timeout", 5)))
+            self.driver.set_page_load_timeout(timeout)
+            
+        except FileNotFoundError as e:
+            self.log(f"❌ Driver not found: {e}")
+            raise
+        except Exception as e:
+            self.log(f"❌ Failed to start browser: {e}")
+            raise
+    def stop_browser(self):
+        try:
+            if self.driver:
+                self.driver.quit()
+        except Exception as e:
+            print("Error closing browser:", e)
+        self.driver = None
+    def open_start_page(self):
+        url = self.workflow.meta.get("start_url", "")
+        if not url:
+            raise ValueError("Start URL empty")
+        self.log(f"Opening {url}")
+        self.driver.get(url)
+        time.sleep(float(self.workflow.meta.get("page_ready_timeout", 5)))
+    
+    def run(self):
+        try:
+            self.start_browser()
+            self.open_start_page()
+            
+            # Build a set of all child indices
+            child_indices_set = set()
+            for action in self.workflow.actions:
+                if action.get("type") == "Loop Click":
+                    child_indices_set.update(action.get("child_indices", []))
+
+            for i, action in enumerate(self.workflow.actions):
+                # If this action is a child of *any* Loop Click, skip it.
+                # It will be executed by its parent.
+                if i in child_indices_set:
+                    self.log(f"Action {i+1}/{len(self.workflow.actions)}: {action.get('type')} (is child, skipping main execution)")
+                    continue
+                    
+                self.log(f"Action {i+1}/{len(self.workflow.actions)}: {action.get('type')}")
+                
+                # Run the action
+                self._execute_action(action)
+                
+                if action.get("type") == "End Flag":
+                    self.log("End Flag reached.")
+                    break
+            else:
+                # If no End Flag was found or run
+                if not self.data_records:
+                     self.log("⚠️ Workflow finished, but no End Flag was found. No data was extracted.")
+                else:
+                    self._save_data()
+                    self.log("Workflow finished; saved data.")
+        except Exception as e:
+            self.log(f"Execution error: {e}")
+            self.log(f"Data records collected so far: {len(self.data_records)}")
+        finally:
+            self.stop_browser()
+
+    def _execute_action(self, action):
+        """Helper to run a single action by type."""
+        t = action.get("type")
+        if t == "Loop Click":
+            self._run_loop_click(action)
+        elif t == "Load More Button":
+            self._run_load_more(action)
+        elif t == "Extract HTML Data":
+            self._run_extract(action)
+        elif t == "Infinite Scroll":
+            self._run_infinite_scroll(action)
+        elif t == "End Flag":
+            self._save_data()
+            self.log("End Flag: saved data.")
+
+    def _run_loop_click(self, action):
+        # New: Check for button container
+        container_struct = action.get("button_container", {})
+        
+        uniform = bool(action.get("uniform", True))
+        wait_after_click = float(action.get("wait_after_click", 1.0))
+        go_back = bool(action.get("go_back", False))
+        
+        clicked = 0
+        if uniform:
+            struct = action.get("button_structure", {})
+            max_clicks = int(action.get("number_of_buttons", 10))
+            
+            # We click by *index* (occurrence)
+            # We must re-find elements on EACH iteration to prevent StaleElementReferenceException
+            for i in range(max_clicks):
+                # On each loop, re-find all containers
+                current_containers = []
+                if container_struct.get("tag"):
+                    current_containers = self._find_selenium_elements_by_structure(container_struct)
+                    if not current_containers:
+                        self.log("Loop Click (Uniform): Containers disappeared. Stopping.")
+                        break
+                else:
+                    current_containers = [self.driver] # Use whole page
+                    
+                # Find all buttons within all containers
+                all_buttons_now = []
+                for context in current_containers:
+                    all_buttons_now.extend(self._find_selenium_elements_by_structure(struct, root_element=context))
+                
+                if i >= len(all_buttons_now):
+                    self.log(f"Loop Click (Uniform): Found only {len(all_buttons_now)} buttons. Stopping iteration at index {i}.")
+                    break  # No more buttons to click
+                
+                # Get the button for this iteration
+                selenium_elem = all_buttons_now[i]
+                
+                try:
+                    selenium_elem.click()
+                    clicked += 1
+                    self.log(f"Clicked uniform button #{clicked} (index {i})")
+                    time.sleep(wait_after_click)
+                    
+                    # --- NEW Child Action Loop ---
+                    child_indices = action.get("child_indices", [])
+                    self.log(f"Running {len(child_indices)} child action(s)...")
+                    for child_idx in child_indices:
+                        if 0 <= child_idx < len(self.workflow.actions):
+                            child_action = self.workflow.actions[child_idx]
+                            self.log(f"  -> Running child: {child_action.get('type')} (Action #{child_idx+1})")
+                            self._execute_action(child_action) # Recursive call
+                        else:
+                            self.log(f"  -> ⚠️ Invalid child index: {child_idx}")
+                    # --- End Child Action Loop ---
+                        
+                    if go_back:
+                        self.log("Going back...")
+                        self.driver.back()
+                        time.sleep(wait_after_click)
+                        
+                except Exception as e:
+                    self.log(f"Error clicking uniform button at index {i}: {e}")
+                    # Try to continue if not going back, maybe next button works
+                    if go_back:
+                         self.log("Stopping loop due to error while 'go_back' is active.")
+                         break # If we go back, we must break
+            
+            self.log(f"Uniform loop click done, clicked {clicked}.")
+
+        else: # Non-uniform
+            button_list = action.get("button_list", [])
+            for i, struct in enumerate(button_list):
+                # On each loop, re-find the containers
+                current_containers = []
+                if container_struct.get("tag"):
+                    current_containers = self._find_selenium_elements_by_structure(container_struct)
+                    if not current_containers:
+                        self.log("Loop Click (Non-Uniform): Containers disappeared. Stopping.")
+                        break
+                else:
+                    current_containers = [self.driver]
+                
+                # Find the *first* occurrence of this button within *any* container
+                selenium_elem = None
+                for context in current_containers:
+                    selenium_elem = self._find_selenium_element_by_structure(struct, occurrence=0, root_element=context)
+                    if selenium_elem:
+                        break # Found it
+                
+                if selenium_elem:
+                    try:
+                        selenium_elem.click()
+                        clicked += 1
+                        self.log(f"Clicked non-uniform button #{clicked} (list index {i})")
+                        time.sleep(wait_after_click)
+                        
+                        # --- NEW Child Action Loop ---
+                        child_indices = action.get("child_indices", [])
+                        self.log(f"Running {len(child_indices)} child action(s)...")
+                        for child_idx in child_indices:
+                            if 0 <= child_idx < len(self.workflow.actions):
+                                child_action = self.workflow.actions[child_idx]
+                                self.log(f"  -> Running child: {child_action.get('type')} (Action #{child_idx+1})")
+                                self._execute_action(child_action) # Recursive call
+                            else:
+                                self.log(f"  -> ⚠️ Invalid child index: {child_idx}")
+                        # --- End Child Action Loop ---
+                        
+                        if go_back:
+                            self.log("Going back...")
+                            self.driver.back()
+                            time.sleep(wait_after_click)
+                            
+                    except Exception as e:
+                        self.log(f"Error clicking non-uniform button at list index {i}: {e}")
+                        if go_back:
+                            self.log("Stopping loop due to error while 'go_back' is active.")
+                            break
+                else:
+                    self.log(f"Non-uniform button at list index {i} not found; skipping.")
+            
+            self.log(f"Non-uniform loop finished, clicked {clicked}.")
+
+    def _find_selenium_elements_by_structure(self, structure, root_element=None):
+        """Helper to find *all* VISIBLE selenium elements matching structure, optionally within a root_element."""
+        if root_element is None:
+            root_element = self.driver
+            
+        tag = (structure.get("tag") or "").strip()
+        if not tag:
+            return []
+            
+        attrs = structure.get("attributes", []) or []
+        parts = [tag]
+        for name, val in attrs:
+            if not name:
+                continue
+            if val:
+                # Use CSS 'contains' selector
+                val_esc = val.replace("'", "\\'")
+                parts.append(f"[{name}*='{val_esc}']")
+            else:
+                parts.append(f"[{name}]")
+        css = "".join(parts)
+        
+        try:
+            elems = root_element.find_elements(By.CSS_SELECTOR, css)
+        except Exception:
+            elems = []
+            
+        text = (structure.get("text") or "").strip()
+        
+        # Filter by text AND visibility
+        filtered = []
+        for e in elems:
+            try:
+                # NEW: Check visibility first
+                if not e.is_displayed():
+                    continue
+                    
+                if text:
+                    if text.lower() in (e.text or "").lower():
+                        filtered.append(e)
+                else:
+                    filtered.append(e)
+            except Exception:
+                # Element might be stale, etc.
+                continue
+        return filtered
+
+    def _find_selenium_element_by_structure(self, structure, occurrence=0, root_element=None):
+        """Finds the Nth (occurrence) VISIBLE selenium element matching structure."""
+        
+        all_matches = self._find_selenium_elements_by_structure(structure, root_element)
+        
+        if len(all_matches) > occurrence:
+            return all_matches[occurrence]
+            
+        # Fallback logic (original) - useful for non-CSS-standard attributes
+        if root_element is None:
+            root_element = self.driver
+        
+        tag = (structure.get("tag") or "").strip()
+        # NEW: Fix bug
+        if not tag:
+            return None
+        attrs = structure.get("attributes", []) or []
+        text = (structure.get("text") or "").strip()
+        
+        try:
+            all_by_tag = root_element.find_elements(By.TAG_NAME, tag)
+            filtered = []
+            for e in all_by_tag:
+                # NEW: Check visibility
+                try:
+                    if not e.is_displayed():
+                        continue
+                except Exception:
+                    continue # Stale element or other issue
+                
+                ok = True
+                for name, val in attrs:
+                    if not name:
+                        continue
+                    aval = e.get_attribute(name)
+                    if aval is None:
+                        ok = False
+                        break
+                    if val and val not in aval:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                if text and text.lower() not in (e.text or "").lower():
+                    continue
+                filtered.append(e)
+                
+            if len(filtered) > occurrence:
+                return filtered[occurrence]
+        except Exception:
+            pass
+            
+        return None
+
+    def _run_load_more(self, action):
+        struct = action.get("button_structure", {})
+        max_attempts = int(action.get("max_attempts", 20))
+        wait_after_click = float(action.get("wait_after_click", 1.0))
+        attempt = 0
+        while attempt < max_attempts:
+            attempt += 1
+            elem = self._find_selenium_element_by_structure(struct, occurrence=0)
+            if not elem:
+                self.log("Load More not found; stopping.")
+                break
+            try:
+                elem.click()
+                self.log(f"Clicked Load More (attempt {attempt})")
+                time.sleep(wait_after_click)
+            except Exception as e:
+                self.log(f"Error clicking Load More: {e}")
+                break
+        self.log(f"Load More finished after {attempt} attempts.")
+
+    def _run_extract(self, action):
+        soup = BeautifulSoup(self.driver.page_source, "html.parser")
+        
+        # --- New logic ---
+        container_unique = bool(action.get("container_unique", True))
+        container_struct = action.get("container", {})
+        fields = action.get("fields", [])
+        parent = action.get("parent_container", {})
+        range_start = action.get("container_range_start", {})
+        range_end = action.get("container_range_end", {})
+        records = 0
+
+        self.log(f"Extract mode: container_unique={container_unique}")
+        self.log(f"Looking for container: tag='{container_struct.get('tag', '')}', attributes={container_struct.get('attributes', [])}")
+        self.log(f"Number of fields to extract: {len(fields)}")
+
+        # --- Step 1: Find all potential container_soup objects ---
+        all_container_soups = []
+        
+        if container_unique:
+            self.log("Using 'container_unique = True' logic.")
+            all_container_soups = find_elements_by_structure(soup, container_struct)
+        
+        else: # container_unique is False
+            self.log("Using 'container_unique = False' logic.")
+            if parent.get("tag"):
+                self.log(f"Using Parent Container mode with tag '{parent.get('tag')}'")
+                parents = find_elements_by_structure(soup, parent)
+                self.log(f"Found {len(parents)} parent container(s)")
+                for p in parents:
+                    tag = container_struct.get("tag", "")
+                    if tag:
+                        children = p.find_all(tag)
+                        for c in children:
+                            if element_matches(c, container_struct):
+                                all_container_soups.append(c)
+                    else:
+                        self.log("Warning: No container tag specified in Parent mode.")
+                
+            elif range_start.get("tag") or range_end.get("tag"):
+                self.log(f"Using Data Container Relative Positioning mode.")
+                start_tag = range_start.get('tag', '')
+                end_tag = range_end.get('tag', '')
+                self.log(f"Start element: tag='{start_tag}', End element: tag='{end_tag}'")
+                
+                all_tags = soup.find_all(True)
+                start_idx = None
+                end_idx = None
+
+                for idx, el in enumerate(all_tags):
+                    if start_idx is None and start_tag and element_matches(el, range_start):
+                        start_idx = idx
+                        self.log(f"Found start element at index {idx}")
+                    if end_idx is None and end_tag and element_matches(el, range_end):
+                        end_idx = idx
+                        self.log(f"Found end element at index {idx}")
+                    
+                    if (start_idx is not None or not start_tag) and \
+                       (end_idx is not None or not end_tag):
+                        break
+                
+                if start_tag and end_tag and start_idx is not None:
+                    end_idx = None # Reset
+                    for idx in range(start_idx + 1, len(all_tags)):
+                        if element_matches(all_tags[idx], range_end):
+                            end_idx = idx
+                            self.log(f"Found end element *after* start at index {idx}")
+                            break
+
+                if start_tag and start_idx is None:
+                    self.log("⚠️ Start element not found. Range invalid.")
+                elif end_tag and end_idx is None:
+                    self.log("⚠️ End element not found. Range invalid.")
+                else:
+                    final_start_idx = start_idx if start_idx is not None else -1
+                    final_end_idx = end_idx if end_idx is not None else len(all_tags)
+
+                    if final_start_idx < final_end_idx:
+                        segment = all_tags[final_start_idx + 1 : final_end_idx]
+                        self.log(f"Extracting from range: {len(segment)} elements between start and end")
+                        for el in segment:
+                            if el.name == container_struct.get("tag", "") and element_matches(el, container_struct):
+                                all_container_soups.append(el)
+                    else:
+                        self.log(f"⚠️ Range not valid: start_idx={start_idx}, end_idx={end_idx}")
+
+            else:
+                self.log("⚠️ container_unique=False but no Parent or Container Range provided.")
+                self.log("Falling back to finding all matching containers on page.")
+                all_container_soups = find_elements_by_structure(soup, container_struct)
+
+        # --- Step 2: Filter containers (must contain at least one data field) ---
+        self.log(f"Found {len(all_container_soups)} potential containers. Validating...")
+        valid_container_soups = []
+        if not fields:
+            self.log("No data fields defined. All found containers are considered valid.")
+            valid_container_soups = all_container_soups
+        else:
+            for c in all_container_soups:
+                is_valid = False
+                for f in fields:
+                    field_selector = f.get("selector", {})
+                    if not field_selector.get("tag"):
+                        # Field is container text, so container is valid
+                        is_valid = True
+                        break
+                    
+                    # Check if *any* element matches the field's base selector
+                    candidates = c.find_all(field_selector.get("tag"))
+                    for cand in candidates:
+                        if element_matches(cand, field_selector):
+                            is_valid = True
+                            break
+                    if is_valid:
+                        break # This container is valid, move to next container
+            
+                if is_valid:
+                    valid_container_soups.append(c)
+
+        self.log(f"Found {len(valid_container_soups)} valid data containers.")
+
+        # --- Step 3: Extract data from valid containers ---
+        for c in valid_container_soups:
+            rec = {}
+            for f in fields:
+                fname = f.get("name", "field")
+                # Pass the *full* field definition dict
+                rec[fname] = extract_field_value(c, f)
+            self.data_records.append(rec)
+            records += 1
+        
+        # --- Step 4: Final Logging ---
+        if records == 0:
+            self.log(f"⚠️ WARNING: Extracted 0 records in this step!")
+            self.log("Tips for troubleshooting:")
+            self.log("  1. Use browser mode 'visible' to see what the page looks like")
+            self.log("  2. Check if container tag and attributes are correct")
+            self.log("  3. Check 'Parent Container' or 'Container Relative Positioning' if container_unique=False")
+            self.log("  4. Verify page is fully loaded (increase page ready timeout)")
+            self.log("  5. Verify field selectors match elements *inside* the valid containers")
+        else:
+            self.log(f"✅ Extracted {records} record(s) in this step.")
+
+    def _run_infinite_scroll(self, action):
+        page_scroll = bool(action.get("page_scroll", True))
+        step = int(action.get("scroll_step", 1000))
+        pause = float(action.get("pause_per_scroll", 1.0))
+        max_attempts = int(action.get("max_scroll_attempts", 50))
+        attempts = 0
+        last_height = self.driver.execute_script("return document.body.scrollHeight")
+        while attempts < max_attempts:
+            attempts += 1
+            if page_scroll:
+                self.driver.execute_script(f"window.scrollBy(0, {step});")
+            else:
+                struct = action.get("scroll_element", {})
+                tag = struct.get("tag", "")
+                attrs = struct.get("attributes", [])
+                js_sel = None
+                if tag:
+                    if attrs and attrs[0][0]:
+                        aname, aval = attrs[0]
+                        js_sel = f"{tag}[{aname}='{aval}']"
+                    else:
+                        js_sel = tag
+                if js_sel:
+                    script = f"""
+                    el = document.querySelector('{js_sel}');
+                    if (el) {{ el.scrollBy(0, {step}); return true; }} else {{ return false; }}
+                    """
+                    try:
+                        res = self.driver.execute_script(script)
+                        if not res:
+                            self.log("Scrollable element not found; stopping.")
+                            break
+                    except Exception as e:
+                        self.log(f"Error scrolling element: {e}")
+                        break
+                else:
+                    self.log("No scroll element configured; stopping.")
+                    break
+            time.sleep(pause)
+            new_height = self.driver.execute_script("return document.body.scrollHeight")
+            if new_height == last_height:
+                break
+            last_height = new_height
+        self.log(f"Infinite scroll finished after {attempts} attempts.")
+
+    def _save_data(self):
+        if not self.data_records:
+            self.log("⚠️ WARNING: No data to save. Zero records were extracted.")
+            self.log("Possible reasons:")
+            self.log("  - Container elements not found on the page")
+            self.log("  - Field selectors don't match any elements")
+            self.log("  - Page not fully loaded before extraction")
+            self.log("  - Incorrect HTML structure specifications")
+            return
+        out_dir = self.workflow.meta.get("output_dir", os.getcwd())
+        base = self.workflow.meta.get("output_filename", "scraped_data")
+        fmt = self.workflow.meta.get("output_format", "xlsx")
+        filename = f"{base}_raw.{fmt}"
+        out_path = os.path.join(out_dir, filename)
+        
+        df = pd.DataFrame(self.data_records)
+        records_before = len(df)
+        
+        # --- NEW Deduplication Logic ---
+        should_deduplicate = self.workflow.meta.get("deduplicate_data", True)
+        if should_deduplicate and not df.empty:
+            self.log(f"Deduplication enabled. Checking {records_before} records...")
+            
+            # --- Normalization for deduplication ---
+            df_normalized = df.copy()
+            
+            def normalize_text(s):
+                if isinstance(s, str):
+                    s = s.lower()
+                    s = re.sub(r'\s+', ' ', s)
+                    s = s.strip()
+                return s
+
+            try:
+                for col in df_normalized.select_dtypes(include=['object']).columns:
+                    df_normalized[col] = df_normalized[col].apply(normalize_text)
+                
+                duplicates_mask = df_normalized.duplicated(keep='first')
+                df = df[~duplicates_mask]
+                
+            except Exception as e:
+                self.log(f"⚠️ Error during deduplication normalization: {e}. Skipping deduplication.")
+
+            records_after = len(df)
+            duplicates_found = records_before - records_after
+            if duplicates_found > 0:
+                self.log(f"Removed {duplicates_found} duplicate row(s) (case/whitespace insensitive).")
+            else:
+                self.log("No duplicate rows found.")
+        elif not should_deduplicate:
+            self.log("Deduplication is disabled. Saving all records.")
+
+        final_records_to_save = len(df)
+        
+        if final_records_to_save == 0:
+             self.log("⚠️ WARNING: After processing, no data is left to save.")
+             return
+             
+        self.log(f"Attempting to save {final_records_to_save} records to: {out_path}")
+        
+        try:
+            if fmt == "xlsx":
+                df.to_excel(out_path, index=False)
+            elif fmt == "csv":
+                df.to_csv(out_path, index=False)
+            elif fmt == "json":
+                df.to_json(out_path, orient="records", force_ascii=False)
+            else:
+                df.to_excel(out_path, index=False)
+            self.log(f"✅ Successfully saved {final_records_to_save} records to {out_path}")
+        except Exception as e:
+            self.log(f"❌ Failed saving data: {e}")
+
+# ---------- Reusable UI component: HTML Structure Editor ----------
+class HtmlStructureEditor(ttk.Frame):
+    """
+    UI component that lets the user specify:
+      - Tag (dropdown)
+      - Attributes table (add/remove rows of name:value)
+      - Text (optional substring)
+    The editor binds to an action dict's structure in-place.
+    """
+    def __init__(self, parent, structure_dict, *args, **kwargs):
+        super().__init__(parent, *args, **kwargs)
+        self.structure = structure_dict  # mutate in-place
+        # Visual grouping frame
+        self.config(relief=tk.GROOVE, padding=6)
+        # Row 0: Tag dropdown and Text
+        ttk.Label(self, text="Tag:").grid(row=0, column=0, sticky=tk.W)
+        self.tag_var = tk.StringVar(value=self.structure.get("tag", ""))
+        self.tag_combo = ttk.Combobox(self, textvariable=self.tag_var, values=COMMON_TAGS, width=14)
+        self.tag_combo.grid(row=0, column=1, sticky=tk.W, padx=4)
+        ttk.Label(self, text="Text (optional):").grid(row=0, column=2, sticky=tk.W)
+        self.text_var = tk.StringVar(value=self.structure.get("text", ""))
+        self.text_entry = ttk.Entry(self, textvariable=self.text_var, width=28)
+        self.text_entry.grid(row=0, column=3, sticky=tk.W, padx=4)
+
+        # Attributes list area
+        attrs_frame = ttk.Frame(self)
+        attrs_frame.grid(row=1, column=0, columnspan=4, sticky=tk.W+tk.E, pady=(8,0))
+        ttk.Label(attrs_frame, text="Attributes (name | value)").pack(anchor=tk.W)
+        self.attrs_container = ttk.Frame(attrs_frame)
+        self.attrs_container.pack(fill=tk.X, pady=4)
+        # Buttons to add attribute
+        btn_frame = ttk.Frame(attrs_frame)
+        btn_frame.pack(fill=tk.X)
+        self.add_attr_btn = ttk.Button(btn_frame, text="+ Add attribute", command=self._add_attr_row)
+        self.add_attr_btn.pack(side=tk.LEFT)
+        # initial rows
+        self.rows = []
+        # populate from structure
+        self._refresh_rows()
+
+        # bind changes back to structure on focus out or change events
+        self.tag_var.trace_add("write", lambda *a: self._write_back())
+        self.text_var.trace_add("write", lambda *a: self._write_back())
+
+    def _refresh_rows(self):
+        # clear
+        for w in self.attrs_container.winfo_children():
+            w.destroy()
+        self.rows = []
+        for i, (n, v) in enumerate(self.structure.get("attributes", []) if self.structure.get("attributes") else []):
+            self._insert_attr_row(i, n, v)
+        # if none, create one empty row
+        if not self.rows:
+            self.structure["attributes"] = []
+            self._add_attr_row()
+
+    def _insert_attr_row(self, idx, name_val_n, name_val_v):
+        nvar = tk.StringVar(value=name_val_n)
+        vvar = tk.StringVar(value=name_val_v)
+        rowframe = ttk.Frame(self.attrs_container)
+        rowframe.pack(fill=tk.X, pady=2)
+        n_entry = ttk.Entry(rowframe, textvariable=nvar, width=16)
+        n_entry.pack(side=tk.LEFT, padx=(0,6))
+        v_entry = ttk.Entry(rowframe, textvariable=vvar, width=28)
+        v_entry.pack(side=tk.LEFT, padx=(0,6))
+        def remove():
+            # remove this row from structure and refresh
+            try:
+                self.structure["attributes"].pop(idx)
+            except Exception:
+                pass
+            self._refresh_rows()
+            self._write_back()
+        remove_btn = ttk.Button(rowframe, text="Remove", command=remove)
+        remove_btn.pack(side=tk.LEFT)
+        # save vars
+        self.rows.append((nvar, vvar, rowframe, n_entry, v_entry, remove_btn))
+        # update structure on change
+        nvar.trace_add("write", lambda *a: self._write_back())
+        vvar.trace_add("write", lambda *a: self._write_back())
+
+    def _add_attr_row(self):
+        # append to underlying structure and refresh
+        self.structure.setdefault("attributes", []).append(["", ""])
+        self._refresh_rows()
+        self._write_back()
+
+    def _write_back(self):
+        # commit UI values back into structure dict
+        self.structure["tag"] = (self.tag_var.get() or "").strip()
+        self.structure["text"] = (self.text_var.get() or "").strip()
+        attrs = []
+        for nvar, vvar, _, _, _, _ in self.rows:
+            n = (nvar.get() or "").strip()
+            v = (vvar.get() or "").strip()
+            if n or v:
+                attrs.append([n, v])
+        self.structure["attributes"] = attrs
+
+    def set_disabled(self, disabled: bool):
+        """Enable or disable all widgets in this editor."""
+        state = "disabled" if disabled else "normal"
+        self.tag_combo.config(state=state)
+        self.text_entry.config(state=state)
+        self.add_attr_btn.config(state=state)
+        for nvar, vvar, frame, n_entry, v_entry, remove_btn in self.rows:
+            n_entry.config(state=state)
+            v_entry.config(state=state)
+            remove_btn.config(state=state)
+
+# ---------- Main Application UI ----------
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Web Scraper Workflow Builder (v9.0 - Data Identification)")
+        self.geometry("1200x760")
+        self.workflow = Workflow()
+        self.selected_action_index = None
+        self.last_engine = None  # Store last engine for log viewing
+        self._build_ui()
+        self._refresh_canvas()
+
+    def _build_ui(self):
+        self._create_menu()
+        # Paned layout: left canvas + right config
+        main_pane = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        main_pane.pack(fill=tk.BOTH, expand=True)
+
+        left_frame = ttk.Frame(main_pane, width=750)
+        right_frame = ttk.Frame(main_pane, width=450)
+        main_pane.add(left_frame, weight=3)
+        main_pane.add(right_frame, weight=1)
+
+        # Metadata area
+        meta = ttk.LabelFrame(left_frame, text="Workflow Metadata")
+        meta.pack(fill=tk.X, padx=8, pady=6)
+        ttk.Label(meta, text="Start URL:").grid(row=0, column=0, sticky=tk.W, padx=4, pady=2)
+        self.start_url_var = tk.StringVar()
+        ttk.Entry(meta, textvariable=self.start_url_var, width=90).grid(row=0, column=1, padx=4, pady=2, sticky=tk.W, columnspan=3)
+        ttk.Label(meta, text="Output filename (base):").grid(row=1, column=0, sticky=tk.W, padx=4, pady=2)
+        self.output_filename_var = tk.StringVar(value=self.workflow.meta["output_filename"])
+        ttk.Entry(meta, textvariable=self.output_filename_var).grid(row=1, column=1, sticky=tk.W, padx=4, pady=2)
+        ttk.Label(meta, text="Output directory:").grid(row=2, column=0, sticky=tk.W, padx=4, pady=2)
+        self.output_dir_var = tk.StringVar(value=self.workflow.meta["output_dir"])
+        ttk.Entry(meta, textvariable=self.output_dir_var, width=60).grid(row=2, column=1, sticky=tk.W, padx=4, pady=2)
+        ttk.Button(meta, text="Browse...", command=self._select_output_dir).grid(row=2, column=2, padx=4)
+        ttk.Label(meta, text="Output format:").grid(row=3, column=0, sticky=tk.W, padx=4, pady=2)
+        self.output_format_var = tk.StringVar(value=self.workflow.meta["output_format"])
+        ttk.Combobox(meta, textvariable=self.output_format_var, values=["xlsx", "csv", "json"], width=8).grid(row=3, column=1, sticky=tk.W)
+        
+        ttk.Label(meta, text="Browser type:").grid(row=3, column=1, sticky=tk.E, padx=80)
+        self.browser_type_var = tk.StringVar(value=self.workflow.meta.get("browser_type", "chrome"))
+        ttk.Combobox(meta, textvariable=self.browser_type_var, values=["chrome", "edge"], width=10).grid(row=3, column=2, sticky=tk.W)
+        
+        ttk.Label(meta, text="Browser mode:").grid(row=4, column=0, sticky=tk.W, padx=4, pady=2)
+        self.browser_mode_var = tk.StringVar(value=self.workflow.meta["browser_mode"])
+        ttk.Combobox(meta, textvariable=self.browser_mode_var, values=["headless", "visible"], width=10).grid(row=4, column=1, sticky=tk.W)
+        
+        ttk.Label(meta, text="Page ready timeout (s):").grid(row=4, column=1, sticky=tk.E, padx=80)
+        self.timeout_var = tk.IntVar(value=self.workflow.meta["page_ready_timeout"])
+        ttk.Entry(meta, textvariable=self.timeout_var, width=8).grid(row=4, column=2, sticky=tk.W)
+
+        self.deduplicate_var = tk.BooleanVar(value=self.workflow.meta.get("deduplicate_data", True))
+        ttk.Checkbutton(meta, text="Deduplicate data before saving", variable=self.deduplicate_var).grid(row=5, column=0, sticky=tk.W, padx=4, pady=2, columnspan=3)
+
+        # Canvas area
+        canvas_frame = ttk.LabelFrame(left_frame, text="Workflow Canvas")
+        canvas_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=6)
+        self.canvas = tk.Canvas(canvas_frame)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vscroll = ttk.Scrollbar(canvas_frame, orient=tk.VERTICAL, command=self.canvas.yview)
+        vscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.canvas.configure(yscrollcommand=vscroll.set)
+        self.canvas.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.inner_frame = ttk.Frame(self.canvas)
+        self.canvas.create_window((0,0), window=self.inner_frame, anchor='nw')
+        controls = ttk.Frame(left_frame)
+        controls.pack(fill=tk.X, padx=8, pady=6)
+        ttk.Button(controls, text="Add Action", command=self._on_add_action_click).pack(side=tk.LEFT)
+        ttk.Button(controls, text="Run Workflow", command=self._run_workflow_threaded).pack(side=tk.LEFT, padx=6)
+        ttk.Button(controls, text="View Execution Log", command=self._view_execution_log).pack(side=tk.LEFT, padx=6)
+
+        # Config panel on right - NOW SCROLLABLE
+        config_outer = ttk.LabelFrame(right_frame, text="Action Config")
+        config_outer.pack(fill=tk.BOTH, expand=True, padx=8, pady=6)
+        
+        self.config_canvas = tk.Canvas(config_outer)
+        self.config_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        config_vscroll = ttk.Scrollbar(config_outer, orient=tk.VERTICAL, command=self.config_canvas.yview)
+        config_vscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.config_canvas.configure(yscrollcommand=config_vscroll.set)
+        
+        self.config_panel = ttk.Frame(self.config_canvas)
+        self.config_canvas.create_window((0, 0), window=self.config_panel, anchor='nw')
+        
+        self.config_panel.bind('<Configure>', lambda e: self.config_canvas.configure(scrollregion=self.config_canvas.bbox("all")))
+        
+        def _on_main_canvas_mousewheel(event):
+            self.config_canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+        self._on_main_canvas_mousewheel = _on_main_canvas_mousewheel # Save ref
+        self.config_canvas.bind_all("<MouseWheel>", self._on_main_canvas_mousewheel)
+        
+        ttk.Label(self.config_panel, text="Select an action on the left to edit its configuration.", wraplength=380).pack(padx=8, pady=8)
+
+        # Status bar
+        self.status_var = tk.StringVar(value="Ready")
+        status = ttk.Frame(self)
+        status.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Label(status, textvariable=self.status_var).pack(side=tk.LEFT, padx=4)
+
+    # ---------- Canvas rendering ----------
+    def _refresh_canvas(self):
+        for w in self.inner_frame.winfo_children():
+            w.destroy()
+        
+        child_indices_set = set()
+        for parent in self.workflow.actions:
+            if parent.get("type") == "Loop Click":
+                child_indices_set.update(parent.get("child_indices", []))
+
+        for idx, action in enumerate(self.workflow.actions):
+            is_child = (idx in child_indices_set)
+            
+            indent_level = 0
+            temp_actions = self.workflow.actions
+            
+            def get_indent(action_idx):
+                for p_idx, p_action in enumerate(temp_actions):
+                    if p_action.get("type") == "Loop Click":
+                        if action_idx in p_action.get("child_indices", []):
+                            return 1 + get_indent(p_idx)
+                return 0
+            
+            indent_level = get_indent(idx)
+            
+            frame = ttk.Frame(self.inner_frame, relief=tk.RIDGE, borderwidth=2)
+            
+            indent_px = indent_level * 32
+            
+            if is_child:
+                frame.config(style="Child.TFrame")
+                frame.pack(fill=tk.X, padx=(8 + indent_px, 8), pady=6)
+            else:
+                frame.pack(fill=tk.X, padx=8, pady=6)
+                
+            title = f"{idx+1}. {action.get('type')}"
+            ttk.Label(frame, text=title, font=("Segoe UI", 10, "bold")).pack(side=tk.LEFT, padx=6)
+            ttk.Button(frame, text="Select", command=partial(self._select_action, idx)).pack(side=tk.RIGHT, padx=4)
+            ttk.Button(frame, text="Delete", command=partial(self._delete_action, idx)).pack(side=tk.RIGHT)
+            
+            if action.get("type") == "Loop Click" and action.get("child_indices"):
+                child_count = len(action.get("child_indices", []))
+                ttk.Label(frame, text=f"({child_count} children)", foreground="blue").pack(side=tk.RIGHT, padx=8)
+
+    # ---------- Add / Remove actions ----------
+    def _on_add_action_click(self):
+        popup = tk.Toplevel(self)
+        popup.title("Add Action")
+        popup.geometry("320x260")
+        ttk.Label(popup, text="Choose action type:").pack(padx=8, pady=8)
+        for t in ACTION_TYPES:
+            # Pass parent_action=None
+            ttk.Button(popup, text=t, width=28, command=partial(self._add_action_and_close, t, popup, None)).pack(padx=8, pady=4)
+    
+    def _add_action_and_close(self, atype, popup, parent_action=None):
+        popup.destroy()
+        action_dict = None
+        if atype == "Loop Click":
+            action_dict = make_loop_click_action()
+        elif atype == "Load More Button":
+            action_dict = make_load_more_action()
+        elif atype == "Extract HTML Data":
+            action_dict = make_extract_action()
+            # Add one default field with the new structure
+            action_dict["fields"].append(make_data_field_default("Field 1"))
+        elif atype == "Infinite Scroll":
+            action_dict = make_infinite_scroll_action()
+        elif atype == "End Flag":
+            action_dict = make_end_flag_action()
+        
+        if action_dict is None:
+            return
+
+        if parent_action:
+            try:
+                parent_idx = self.workflow.actions.index(parent_action)
+                child_indices = parent_action.get("child_indices", [])
+                insert_at = parent_idx + 1
+                if child_indices:
+                    max_child_idx = max(child_indices)
+                    insert_at = max_child_idx + 1
+                
+                new_action_idx = self.workflow.add_action(action_dict, pos=insert_at)
+                parent_action.setdefault("child_indices", []).append(new_action_idx)
+                
+            except ValueError:
+                new_action_idx = self.workflow.add_action(action_dict)
+                parent_action.setdefault("child_indices", []).append(new_action_idx)
+        else:
+            self.workflow.add_action(action_dict)
+
+        self._refresh_canvas()
+        if parent_action:
+            self._load_config_for_action(parent_action)
+
+    def _select_action(self, idx):
+        self.selected_action_index = idx
+        self._load_config_for_action(self.workflow.actions[idx])
+
+    def _delete_action(self, idx):
+        if not messagebox.askyesno("Delete", f"Delete action {idx+1}?\n\nThis will ALSO delete all of its child actions (if any)."):
+            return
+            
+        action_to_delete = self.workflow.actions[idx]
+        
+        indices_to_delete = set()
+        
+        def find_all_children(parent_idx):
+            if parent_idx in indices_to_delete:
+                return
+            
+            if not (0 <= parent_idx < len(self.workflow.actions)):
+                return
+                
+            indices_to_delete.add(parent_idx)
+            parent_action = self.workflow.actions[parent_idx]
+            
+            if parent_action.get("type") == "Loop Click":
+                child_indices = parent_action.get("child_indices", [])
+                for child_idx in child_indices:
+                    find_all_children(child_idx) # Recurse
+                    
+        find_all_children(idx)
+        
+        sorted_indices = sorted(list(indices_to_delete), reverse=True)
+        
+        for idx_to_remove in sorted_indices:
+            self.workflow.remove_action_and_fix(idx_to_remove)
+            
+        self.selected_action_index = None
+        self._refresh_canvas()
+        self._clear_config_panel()
+
+    # ---------- Config panel rendering (dynamic) ----------
+    def _clear_config_panel(self):
+        for w in self.config_panel.winfo_children():
+            w.destroy()
+        ttk.Label(self.config_panel, text="Select an action on the left to edit its configuration.", wraplength=380).pack(padx=8, pady=8)
+
+    def _load_config_for_action(self, action):
+        # clear panel
+        for w in self.config_panel.winfo_children():
+            w.destroy()
+        ttk.Label(self.config_panel, text=f"Config: {action.get('type')}", font=("Segoe UI", 11, "bold")).pack(anchor=tk.W, padx=8, pady=6)
+        t = action.get("type")
+        if t == "Loop Click":
+            self._config_loop_click(action)
+        elif t == "Load More Button":
+            self._config_load_more(action)
+        elif t == "Extract HTML Data":
+            self._config_extract(action)
+        elif t == "Infinite Scroll":
+            self._config_infinite_scroll(action)
+        elif t == "End Flag":
+            ttk.Label(self.config_panel, text="End Flag: no config").pack(padx=8, pady=8)
+        # Save / Close controls
+        ctrl = ttk.Frame(self.config_panel)
+        ctrl.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=8)
+        ttk.Button(ctrl, text="Save Config", command=partial(self._save_current_config, action)).pack(side=tk.RIGHT, padx=6)
+        ttk.Button(ctrl, text="Close", command=self._clear_config_panel).pack(side=tk.RIGHT)
+
+    # ---------- Action-specific config builders ----------
+    def _config_loop_click(self, action):
+        frm = ttk.Frame(self.config_panel)
+        frm.pack(fill=tk.X, padx=8, pady=6)
+        
+        # --- General settings ---
+        gen_frame = ttk.Frame(frm)
+        gen_frame.pack(fill=tk.X)
+        ttk.Label(gen_frame, text="Wait after click (s):").grid(row=0, column=0, sticky=tk.W, pady=2)
+        wait_var = tk.DoubleVar(value=action.get("wait_after_click", 1.0))
+        ttk.Entry(gen_frame, textvariable=wait_var, width=8).grid(row=0, column=1, sticky=tk.W, padx=4)
+
+        go_back_var = tk.BooleanVar(value=action.get("go_back", False))
+        ttk.Checkbutton(gen_frame, text="Go back after children run", variable=go_back_var).grid(row=1, column=0, sticky=tk.W, columnspan=2)
+        
+        # --- Optional Button Container ---
+        container_section = ttk.LabelFrame(self.config_panel, text="Optional: Button Container")
+        container_section.pack(fill=tk.X, padx=8, pady=6)
+        ttk.Label(container_section, text="If specified, only finds buttons inside this container.").pack(anchor=tk.W, padx=4)
+        container_html_editor = HtmlStructureEditor(container_section, action.get("button_container", make_html_structure_default("")))
+        container_html_editor.pack(fill=tk.X, padx=4, pady=4)
+        
+        # --- Uniform/Non-Uniform ---
+        uniform_var = tk.BooleanVar(value=action.get("uniform", True))
+        def on_uniform_toggle(*a):
+            state_uniform = uniform_var.get()
+            if state_uniform:
+                set_frame_state(uniform_section, "normal")
+                set_frame_state(nonuniform_section, "disabled")
+                uniform_html_editor.set_disabled(False)
+            else:
+                set_frame_state(uniform_section, "disabled")
+                set_frame_state(nonuniform_section, "normal")
+                uniform_html_editor.set_disabled(True)
+        ttk.Checkbutton(frm, text="Uniform button structure", variable=uniform_var, command=on_uniform_toggle).pack(anchor=tk.W, pady=4)
+
+        # --- Uniform Section ---
+        uniform_section = ttk.LabelFrame(self.config_panel, text="Uniform Button Structure (Active if 'Uniform' checked)")
+        uniform_section.pack(fill=tk.X, padx=8, pady=6)
+        
+        num_frame = ttk.Frame(uniform_section)
+        num_frame.pack(fill=tk.X, padx=4, pady=4)
+        ttk.Label(num_frame, text="Number of buttons (max):").pack(side=tk.LEFT)
+        num_var = tk.IntVar(value=action.get("number_of_buttons", 10))
+        ttk.Entry(num_frame, textvariable=num_var, width=8).pack(side=tk.LEFT, padx=4)
+        
+        uniform_html_editor = HtmlStructureEditor(uniform_section, action.get("button_structure", make_html_structure_default("button")))
+        uniform_html_editor.pack(fill=tk.X, padx=4, pady=4)
+
+        # --- Non-Uniform Section ---
+        nonuniform_section = ttk.LabelFrame(self.config_panel, text="Non-uniform Button List (Active if 'Uniform' unchecked)")
+        nonuniform_section.pack(fill=tk.BOTH, padx=8, pady=6, expand=True)
+        
+        nonuniform_listbox = tk.Listbox(nonuniform_section)
+        nonuniform_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4, pady=4)
+        nb_scroll = ttk.Scrollbar(nonuniform_section, orient=tk.VERTICAL, command=nonuniform_listbox.yview)
+        nonuniform_listbox.configure(yscrollcommand=nb_scroll.set)
+        nb_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        def refresh_nonuniform_list():
+            nonuniform_listbox.delete(0, tk.END)
+            for b in action.get("button_list", []):
+                tag_text = f"{b.get('tag','') or ''}"
+                text_text = f" | {b.get('text','') or ''}" if b.get('text','') else ""
+                nonuniform_listbox.insert(tk.END, f"{tag_text}{text_text}")
+        refresh_nonuniform_list()
+        
+        def add_nonuniform():
+            p = tk.Toplevel(self)
+            p.title("Add Button")
+            p.geometry("500x400")
+            
+            temp_structure = make_html_structure_default("button")
+            
+            ttk.Label(p, text="Button HTML Structure:").pack(padx=8, pady=8, anchor=tk.W)
+            
+            html_editor = HtmlStructureEditor(p, temp_structure)
+            html_editor.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+            
+            def save():
+                html_editor._write_back()
+                action.setdefault("button_list", []).append(temp_structure)
+                refresh_nonuniform_list()
+                p.destroy()
+            
+            ttk.Button(p, text="Add", command=save).pack(pady=8)
+        
+        def remove_nonuniform():
+            sel = nonuniform_listbox.curselection()
+            if not sel:
+                messagebox.showinfo("Select", "Select button to remove")
+                return
+            idx = sel[0]
+            action["button_list"].pop(idx)
+            refresh_nonuniform_list()
+        
+        btns = ttk.Frame(nonuniform_section)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, padx=4, pady=4)
+        ttk.Button(btns, text="+ Add button", command=add_nonuniform).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="Remove selected", command=remove_nonuniform).pack(side=tk.LEFT, padx=4)
+
+        # --- NEW Child Action Section ---
+        child_frame = ttk.LabelFrame(self.config_panel, text="Child Actions (Run after each click)")
+        child_frame.pack(fill=tk.X, padx=8, pady=6)
+        
+        child_listbox = tk.Listbox(child_frame, height=5)
+        child_listbox.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4, pady=4)
+        child_scroll = ttk.Scrollbar(child_frame, orient=tk.VERTICAL, command=child_listbox.yview)
+        child_listbox.configure(yscrollcommand=child_scroll.set)
+        child_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        def refresh_child_list():
+            child_listbox.delete(0, tk.END)
+            child_indices = action.get("child_indices", [])
+            for child_idx in child_indices:
+                if 0 <= child_idx < len(self.workflow.actions):
+                    child_action = self.workflow.actions[child_idx]
+                    child_listbox.insert(tk.END, f"Action #{child_idx+1}: {child_action.get('type')}")
+                else:
+                    child_listbox.insert(tk.END, f"Action #{child_idx+1}: (Invalid Index)")
+        refresh_child_list()
+
+        def add_child():
+            popup = tk.Toplevel(self)
+            popup.title("Add Child Action")
+            popup.geometry("320x260")
+            ttk.Label(popup, text="Choose child action type:").pack(padx=8, pady=8)
+            child_action_types = [t for t in ACTION_TYPES if t != "End Flag"]
+            for t in child_action_types:
+                cmd = partial(self._add_action_and_close, t, popup, parent_action=action)
+                ttk.Button(popup, text=t, width=28, command=cmd).pack(padx=8, pady=4)
+        
+        def remove_child():
+            sel = child_listbox.curselection()
+            if not sel:
+                messagebox.showinfo("Select", "Select child action to remove")
+                return
+            
+            list_idx = sel[0]
+            if list_idx >= len(action.get("child_indices", [])):
+                return
+                
+            child_workflow_idx = action.get("child_indices")[list_idx]
+            
+            if not messagebox.askyesno("Remove child", f"Remove Action #{child_workflow_idx+1}?\n\nThis will delete the action and ALL its children from the main workflow."):
+                return
+
+            self._delete_action(child_workflow_idx)
+            
+            try:
+                current_idx = self.workflow.actions.index(action)
+                self._load_config_for_action(action)
+            except ValueError:
+                self._clear_config_panel()
+                self._refresh_canvas()
+
+        
+        child_btns = ttk.Frame(child_frame)
+        child_btns.pack(fill=tk.X, padx=4, pady=4)
+        ttk.Button(child_btns, text="Add Child...", command=add_child).pack(side=tk.LEFT, padx=4)
+        ttk.Button(child_btns, text="Remove Selected Child", command=remove_child).pack(side=tk.LEFT)
+
+        on_uniform_toggle()
+
+        action["_ui_widgets"] = {
+            "uniform_var": uniform_var,
+            "num_var": num_var,
+            "wait_var": wait_var,
+            "go_back_var": go_back_var,
+            "container_html_editor": container_html_editor,
+            "uniform_html_editor": uniform_html_editor,
+            "nonuniform_listbox": nonuniform_listbox,
+            "child_listbox": child_listbox
+        }
+
+    def _config_load_more(self, action):
+        frm = ttk.Frame(self.config_panel)
+        frm.pack(fill=tk.X, padx=8, pady=6)
+        ttk.Label(frm, text="Load More Button Identification:").pack(anchor=tk.W)
+        html_editor = HtmlStructureEditor(frm, action.get("button_structure", make_html_structure_default("button")))
+        html_editor.pack(fill=tk.X)
+        ttk.Label(frm, text="Max attempts:").pack(anchor=tk.W, pady=(8,0))
+        max_var = tk.IntVar(value=action.get("max_attempts", 20))
+        ttk.Entry(frm, textvariable=max_var, width=8).pack(anchor=tk.W)
+        ttk.Label(frm, text="Wait after click (s):").pack(anchor=tk.W, pady=(8,0))
+        wait_var = tk.DoubleVar(value=action.get("wait_after_click", 1.0))
+        ttk.Entry(frm, textvariable=wait_var, width=8).pack(anchor=tk.W)
+        action["_ui_widgets"] = {"html_editor": html_editor, "max_var": max_var, "wait_var": wait_var}
+
+    def _config_extract(self, action):
+        frm = ttk.Frame(self.config_panel)
+        frm.pack(fill=tk.BOTH, expand=True, padx=8, pady=6)
+        
+        # --- Toggles ---
+        cu_var = tk.BooleanVar(value=action.get("container_unique", True))
+        toggles_frame = ttk.Frame(frm)
+        toggles_frame.pack(fill=tk.X, pady=4)
+        ttk.Checkbutton(toggles_frame, text="Container unique", variable=cu_var, command=lambda: on_uniqueness_change()).grid(row=0, column=0, sticky=tk.W)
+
+        # --- Container block (always visible) ---
+        ttk.Label(frm, text="Container element (each record)").pack(anchor=tk.W, pady=(6,0))
+        container_editor = HtmlStructureEditor(frm, action.get("container", make_html_structure_default("div")))
+        container_editor.pack(fill=tk.X, pady=4)
+
+        # --- Fields (always available) ---
+        fields_frame = ttk.LabelFrame(frm, text="Data Fields (double-click to edit)")
+        fields_frame.pack(fill=tk.BOTH, expand=True, pady=6)
+        
+        fields_listbox = tk.Listbox(fields_frame)
+        fields_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4, pady=4)
+        fl_scroll = ttk.Scrollbar(fields_frame, orient=tk.VERTICAL, command=fields_listbox.yview)
+        fields_listbox.configure(yscrollcommand=fl_scroll.set)
+        fl_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        def refresh_fields():
+            fields_listbox.delete(0, tk.END)
+            for f in action.get("fields", []):
+                fields_listbox.insert(tk.END, f.get("name", "unnamed"))
+        refresh_fields()
+        
+        # --- Field Editor Popup ---
+        def _open_field_editor(field_data, is_new=False):
+            p = tk.Toplevel(self)
+            p.title("Edit Field" if not is_new else "Add Field")
+            # Increased size for new options
+            p.geometry("700x850") # Increased height
+            p.transient(self)
+            p.grab_set()
+
+            # --- Create Canvas and Scrollbar ---
+            popup_canvas = tk.Canvas(p)
+            popup_scrollbar = ttk.Scrollbar(p, orient="vertical", command=popup_canvas.yview)
+            popup_canvas.configure(yscrollcommand=popup_scrollbar.set)
+            
+            popup_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+            popup_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            
+            # --- Main content frame (INSIDE CANVAS) ---
+            content_frame = ttk.Frame(popup_canvas, padding=(10, 10))
+            popup_canvas.create_window((0, 0), window=content_frame, anchor="nw")
+
+            def on_frame_configure(event):
+                popup_canvas.configure(scrollregion=popup_canvas.bbox("all"))
+            content_frame.bind("<Configure>", on_frame_configure)
+            
+            def on_popup_mousewheel(event):
+                popup_canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+            
+            self.config_canvas.bind_all("<MouseWheel>", on_popup_mousewheel) 
+            
+            def on_popup_close():
+                self.config_canvas.bind_all("<MouseWheel>", self._on_main_canvas_mousewheel)
+                p.destroy()
+            
+            p.protocol("WM_DELETE_WINDOW", on_popup_close)
+
+            # --- SECTION 1: ELEMENT IDENTIFICATION ---
+            element_id_frame = ttk.LabelFrame(content_frame, text="Data Field Element Identification")
+            element_id_frame.pack(fill=tk.X, pady=4)
+
+            # --- Field Name ---
+            name_frame = ttk.Frame(element_id_frame)
+            name_frame.pack(fill=tk.X, pady=4, padx=5)
+            ttk.Label(name_frame, text="Field name:").pack(side=tk.LEFT, padx=(0, 5))
+            name_var = tk.StringVar(value=field_data.get("name", ""))
+            ttk.Entry(name_frame, textvariable=name_var, width=40).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            
+            # --- Base HTML Selector ---
+            selector_frame = ttk.LabelFrame(element_id_frame, text="Field HTML Structure (Selector)")
+            selector_frame.pack(fill=tk.X, pady=8, padx=5)
+            html_editor = HtmlStructureEditor(
+                selector_frame, 
+                field_data.get("selector", make_html_structure_default(""))
+            )
+            html_editor.pack(fill=tk.X, padx=5, pady=5)
+            
+            # --- Advanced Matching Frame (Renamed) ---
+            adv_matching_frame = ttk.LabelFrame(element_id_frame, text="Advanced Matching (Optional)")
+            adv_matching_frame.pack(fill=tk.BOTH, expand=True, pady=8, padx=5)
+
+            # --- Index ---
+            index_frame = ttk.Frame(adv_matching_frame)
+            index_frame.pack(fill=tk.X, padx=5, pady=8)
+            ttk.Label(index_frame, text="1. Sequential Index (0-based):").pack(side=tk.LEFT)
+            index_var = tk.IntVar(value=field_data.get("index", 0))
+            ttk.Spinbox(index_frame, from_=0, to=100, textvariable=index_var, width=6).pack(side=tk.LEFT, padx=5)
+            ttk.Label(index_frame, text="(Extract the Nth match)").pack(side=tk.LEFT, fill=tk.X)
+
+            # --- Regex (for element matching) ---
+            regex_frame = ttk.LabelFrame(adv_matching_frame, text="2. Regex Patterns (Filter *elements* by text content)")
+            regex_frame.pack(fill=tk.X, padx=5, pady=8)
+            ttk.Label(regex_frame, text="Selects element if *any* pattern matches. (Max 10)", font=("Segoe UI", 8)).pack(anchor=tk.W, padx=5)
+            
+            regex_vars = []
+            existing_patterns = field_data.get("regex_patterns", [])
+            for i in range(10):
+                rf = ttk.Frame(regex_frame)
+                rf.pack(fill=tk.X, padx=5, pady=2)
+                ttk.Label(rf, text=f"{i+1}:").pack(side=tk.LEFT)
+                var = tk.StringVar()
+                if i < len(existing_patterns):
+                    var.set(existing_patterns[i])
+                ttk.Entry(rf, textvariable=var, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+                regex_vars.append(var)
+
+            # --- Relative Positioning (for element matching) ---
+            relative_frame = ttk.LabelFrame(adv_matching_frame, text="3. Relative Positioning (Find *element* between markers)")
+            relative_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=8)
+            ttk.Label(relative_frame, text="Finds field element *after* Start and *before* End.", font=("Segoe UI", 8)).pack(anchor=tk.W, padx=5)
+            
+            ttk.Label(relative_frame, text="Start (After):").pack(anchor=tk.W, padx=5, pady=(5,0))
+            relative_start_editor = HtmlStructureEditor(
+                relative_frame,
+                field_data.get("relative_start", make_html_structure_default(""))
+            )
+            relative_start_editor.pack(fill=tk.X, padx=5, pady=2)
+            
+            ttk.Label(relative_frame, text="End (Before):").pack(anchor=tk.W, padx=5, pady=(5,0))
+            relative_end_editor = HtmlStructureEditor(
+                relative_frame,
+                field_data.get("relative_end", make_html_structure_default(""))
+            )
+            relative_end_editor.pack(fill=tk.X, padx=5, pady=2)
+
+            
+            # --- SECTION 2: DATA IDENTIFICATION (NEW) ---
+            data_id_frame = ttk.LabelFrame(content_frame, text="Data Identification (Optional - Extract data *from within* the found element)")
+            data_id_frame.pack(fill=tk.BOTH, expand=True, pady=8)
+
+            # --- Subsection 2a: Spatial Awareness ---
+            spatial_frame = ttk.LabelFrame(data_id_frame, text="1. Data Spatial Awareness (Contextual Matching)")
+            spatial_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=8)
+
+            # Line Index
+            line_frame = ttk.Frame(spatial_frame)
+            line_frame.pack(fill=tk.X, padx=5, pady=8)
+            ttk.Label(line_frame, text="Line Index (0-based):").pack(side=tk.LEFT)
+            data_line_index_var = tk.IntVar(value=field_data.get("data_line_index", -1))
+            ttk.Spinbox(line_frame, from_=-1, to=100, textvariable=data_line_index_var, width=6).pack(side=tk.LEFT, padx=5)
+            ttk.Label(line_frame, text="(-1 to disable. Uses text lines *after* spatial positioning, if any.)").pack(side=tk.LEFT, fill=tk.X)
+            
+            # New Relative Positioning
+            ttk.Label(spatial_frame, text="Start (After - find text nodes *after* this element):").pack(anchor=tk.W, padx=5, pady=(5,0))
+            data_relative_start_editor = HtmlStructureEditor(
+                spatial_frame,
+                field_data.get("data_relative_start", make_html_structure_default(""))
+            )
+            data_relative_start_editor.pack(fill=tk.X, padx=5, pady=2)
+            
+            ttk.Label(spatial_frame, text="End (Before - stop finding text nodes *before* this element):").pack(anchor=tk.W, padx=5, pady=(5,0))
+            data_relative_end_editor = HtmlStructureEditor(
+                spatial_frame,
+                field_data.get("data_relative_end", make_html_structure_default(""))
+            )
+            data_relative_end_editor.pack(fill=tk.X, padx=5, pady=2)
+
+            # --- Subsection 2b: Data Extraction Regex ---
+            data_regex_frame = ttk.LabelFrame(data_id_frame, text="2. Data Extraction Regex Pattern")
+            data_regex_frame.pack(fill=tk.X, padx=5, pady=8)
+            ttk.Label(data_regex_frame, text="Extracts data matching *any* pattern. (Max 5)", font=("Segoe UI", 8)).pack(anchor=tk.W, padx=5)
+            
+            data_regex_vars = []
+            existing_data_patterns = field_data.get("data_extraction_regex", [])
+            for i in range(5):
+                rf = ttk.Frame(data_regex_frame)
+                rf.pack(fill=tk.X, padx=5, pady=2)
+                ttk.Label(rf, text=f"{i+1}:").pack(side=tk.LEFT)
+                var = tk.StringVar()
+                if i < len(existing_data_patterns):
+                    var.set(existing_data_patterns[i])
+                ttk.Entry(rf, textvariable=var, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+                data_regex_vars.append(var)
+
+
+            # --- Save Button ---
+            def save():
+                # --- Write back from Element ID editors ---
+                html_editor._write_back()
+                relative_start_editor._write_back()
+                relative_end_editor._write_back()
+                
+                regex_patterns = [v.get().strip() for v in regex_vars if v.get().strip()]
+                
+                field_data["name"] = name_var.get().strip()
+                field_data["selector"] = html_editor.structure
+                field_data["index"] = index_var.get()
+                field_data["regex_patterns"] = regex_patterns
+                field_data["relative_start"] = relative_start_editor.structure
+                field_data["relative_end"] = relative_end_editor.structure
+                
+                # --- Write back from Data ID editors (NEW) ---
+                data_relative_start_editor._write_back()
+                data_relative_end_editor._write_back()
+                
+                data_regex_patterns = [v.get().strip() for v in data_regex_vars if v.get().strip()]
+
+                field_data["data_line_index"] = data_line_index_var.get()
+                field_data["data_relative_start"] = data_relative_start_editor.structure
+                field_data["data_relative_end"] = data_relative_end_editor.structure
+                field_data["data_extraction_regex"] = data_regex_patterns
+                
+                if is_new:
+                    action.setdefault("fields", []).append(field_data)
+                
+                refresh_fields()
+                on_popup_close()
+            
+            ttk.Button(content_frame, text="Save Field", command=save).pack(pady=10)
+
+        def add_field():
+            new_field = make_data_field_default(f"Field {len(action.get('fields',[]))+1}")
+            _open_field_editor(new_field, is_new=True)
+        
+        def edit_field(event=None):
+            sel = fields_listbox.curselection()
+            if not sel:
+                messagebox.showinfo("Select", "Select a field to edit")
+                return
+            idx = sel[0]
+            field_to_edit = action["fields"][idx]
+            _open_field_editor(field_to_edit, is_new=False)
+        
+        fields_listbox.bind("<Double-Button-1>", edit_field)
+        
+        def remove_field():
+            sel = fields_listbox.curselection()
+            if not sel:
+                messagebox.showinfo("Select", "Select field to remove")
+                return
+            idx = sel[0]
+            action["fields"].pop(idx)
+            refresh_fields()
+        
+        btns = ttk.Frame(fields_frame)
+        btns.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Button(btns, text="+ Add field", command=add_field).pack(side=tk.LEFT, padx=4, pady=6)
+        ttk.Button(btns, text="Edit selected", command=edit_field).pack(side=tk.LEFT, padx=4, pady=6)
+        ttk.Button(btns, text="Remove selected", command=remove_field).pack(side=tk.LEFT, padx=4, pady=6)
+
+        # --- Parent/Range sections ---
+        parent_section = ttk.LabelFrame(frm, text="Parent Container (Mandatory if 'Container unique' is False)")
+        parent_section.pack(fill=tk.X, pady=6)
+        parent_editor = HtmlStructureEditor(parent_section, action.get("parent_container", make_html_structure_default("")))
+        parent_editor.pack(fill=tk.X, pady=4)
+        
+        range_section = ttk.LabelFrame(frm, text="Data Container Relative Positioning (Optional)")
+        range_section.pack(fill=tk.X, pady=6)
+        ttk.Label(range_section, text="Start element:").pack(anchor=tk.W, padx=4, pady=(4,0))
+        container_range_start_editor = HtmlStructureEditor(range_section, action.get("container_range_start", make_html_structure_default("")))
+        container_range_start_editor.pack(fill=tk.X, pady=4, padx=4)
+        ttk.Label(range_section, text="End element:").pack(anchor=tk.W, padx=4, pady=(4,0))
+        container_range_end_editor = HtmlStructureEditor(range_section, action.get("container_range_end", make_html_structure_default("")))
+        container_range_end_editor.pack(fill=tk.X, pady=4, padx=4)
+
+        def on_uniqueness_change():
+            cu = cu_var.get()
+            action["container_unique"] = cu
+            
+            if cu:
+                set_frame_state(parent_section, "disabled")
+                set_frame_state(range_section, "disabled")
+                parent_editor.set_disabled(True)
+                container_range_start_editor.set_disabled(True)
+                container_range_end_editor.set_disabled(True)
+            else:
+                set_frame_state(parent_section, "normal")
+                set_frame_state(range_section, "normal")
+                parent_editor.set_disabled(False)
+                container_range_start_editor.set_disabled(False)
+                container_range_end_editor.set_disabled(False)
+        
+        on_uniqueness_change()
+
+        action["_ui_widgets"] = {
+            "cu_var": cu_var,
+            "container_editor": container_editor,
+            "parent_editor": parent_editor,
+            "container_range_start_editor": container_range_start_editor,
+            "container_range_end_editor": container_range_end_editor,
+            "fields_listbox": fields_listbox
+        }
+
+    def _config_infinite_scroll(self, action):
+        frm = ttk.Frame(self.config_panel)
+        frm.pack(fill=tk.X, padx=8, pady=6)
+        
+        page_scroll_var = tk.BooleanVar(value=action.get("page_scroll", True))
+        
+        def on_page_scroll_toggle():
+            if page_scroll_var.get():
+                set_frame_state(scroll_element_section, "disabled")
+                scroll_editor.set_disabled(True)
+            else:
+                set_frame_state(scroll_element_section, "normal")
+                scroll_editor.set_disabled(False)
+        
+        ttk.Checkbutton(frm, text="Page scroll (whole page)", variable=page_scroll_var, command=on_page_scroll_toggle).pack(anchor=tk.W)
+        ttk.Label(frm, text="Scroll step (px):").pack(anchor=tk.W, pady=(6,0))
+        step_var = tk.IntVar(value=action.get("scroll_step", 1000))
+        ttk.Entry(frm, textvariable=step_var, width=10).pack(anchor=tk.W)
+        ttk.Label(frm, text="Pause per scroll (s):").pack(anchor=tk.W, pady=(6,0))
+        pause_var = tk.DoubleVar(value=action.get("pause_per_scroll", 1.0))
+        ttk.Entry(frm, textvariable=pause_var, width=10).pack(anchor=tk.W)
+        ttk.Label(frm, text="Max scroll attempts:").pack(anchor=tk.W, pady=(6,0))
+        max_var = tk.IntVar(value=action.get("max_scroll_attempts", 50))
+        ttk.Entry(frm, textvariable=max_var, width=10).pack(anchor=tk.W)
+        
+        scroll_element_section = ttk.LabelFrame(self.config_panel, text="Scrollable Element (if Page scroll unchecked)")
+        scroll_element_section.pack(fill=tk.X, padx=8, pady=8)
+        scroll_editor = HtmlStructureEditor(scroll_element_section, action.get("scroll_element", make_html_structure_default("")))
+        scroll_editor.pack(fill=tk.X, pady=4, padx=4)
+        
+        on_page_scroll_toggle()
+        
+        action["_ui_widgets"] = {
+            "page_scroll_var": page_scroll_var,
+            "step_var": step_var,
+            "pause_var": pause_var,
+            "max_var": max_var,
+            "scroll_editor": scroll_editor
+        }
+
+    # ---------- Save current config back into action dict ----------
+    def _save_current_config(self, action):
+        idx = self.selected_action_index
+        if idx is None:
+             pass 
+        
+        self.workflow.meta["start_url"] = self.start_url_var.get().strip()
+        self.workflow.meta["output_filename"] = self.output_filename_var.get().strip()
+        self.workflow.meta["output_dir"] = self.output_dir_var.get().strip()
+        self.workflow.meta["output_format"] = self.output_format_var.get().strip()
+        self.workflow.meta["browser_type"] = self.browser_type_var.get().strip()
+        self.workflow.meta["browser_mode"] = self.browser_mode_var.get().strip()
+        self.workflow.meta["page_ready_timeout"] = int(self.timeout_var.get())
+        self.workflow.meta["deduplicate_data"] = bool(self.deduplicate_var.get())
+
+        w = action.get("_ui_widgets", {})
+        t = action.get("type")
+        if t == "Loop Click":
+            action["uniform"] = bool(w["uniform_var"].get())
+            action["number_of_buttons"] = int(w["num_var"].get())
+            action["wait_after_click"] = float(w["wait_var"].get())
+            action["go_back"] = bool(w["go_back_var"].get())
+            w["container_html_editor"]._write_back()
+            action["button_container"] = w["container_html_editor"].structure
+            w["uniform_html_editor"]._write_back()
+            action["button_structure"] = w["uniform_html_editor"].structure
+        elif t == "Load More Button":
+            w["html_editor"]._write_back()
+            action["button_structure"] = w["html_editor"].structure
+            action["max_attempts"] = int(w["max_var"].get())
+            action["wait_after_click"] = float(w["wait_var"].get())
+        elif t == "Extract HTML Data":
+            w["container_editor"]._write_back()
+            action["container"] = w["container_editor"].structure
+            action["container_unique"] = bool(w["cu_var"].get())
+            
+            w["parent_editor"]._write_back()
+            action["parent_container"] = w["parent_editor"].structure
+            
+            w["container_range_start_editor"]._write_back()
+            action["container_range_start"] = w["container_range_start_editor"].structure
+            w["container_range_end_editor"]._write_back()
+            action["container_range_end"] = w["container_range_end_editor"].structure
+            
+            cu = action["container_unique"]
+            parent_tag = action["parent_container"].get("tag", "")
+            if not cu and not parent_tag:
+                messagebox.showerror(
+                    "Validation Error",
+                    "If 'Container unique' is False, you MUST provide a 'Parent container' (with at least a Tag)."
+                )
+                return 
+            
+        elif t == "Infinite Scroll":
+            page_scroll = bool(w["page_scroll_var"].get())
+            action["page_scroll"] = page_scroll
+            action["scroll_step"] = int(w["step_var"].get())
+            action["pause_per_scroll"] = float(w["pause_var"].get())
+            action["max_scroll_attempts"] = int(w["max_var"].get())
+            w["scroll_editor"]._write_back()
+            action["scroll_element"] = w["scroll_editor"].structure
+        
+        messagebox.showinfo("Saved", "Configuration saved for the selected action.")
+        self._refresh_canvas()
+        try:
+            if action in self.workflow.actions:
+                self._load_config_for_action(action)
+            else:
+                self._clear_config_panel()
+        except Exception:
+            self._clear_config_panel()
+
+
+    # ---------- File operations ----------
+    def _select_output_dir(self):
+        d = filedialog.askdirectory(initialdir=self.output_dir_var.get() or os.getcwd())
+        if d:
+            self.output_dir_var.set(d)
+
+    def _create_menu(self):
+        menubar = tk.Menu(self)
+        filem = tk.Menu(menubar, tearoff=0)
+        filem.add_command(label="New Workflow", command=self._new_workflow)
+        filem.add_command(label="Load Workflow...", command=self._load_workflow)
+        filem.add_command(label="Save Workflow...", command=self._save_workflow)
+        filem.add_separator()
+        filem.add_command(label="Exit", command=self.quit)
+        menubar.add_cascade(label="File", menu=filem)
+        runm = tk.Menu(menubar, tearoff=0)
+        runm.add_command(label="Run Workflow", command=self._run_workflow_threaded)
+        menubar.add_cascade(label="Run", menu=runm)
+        self.config(menu=menubar)
+
+    def _new_workflow(self):
+        if not messagebox.askyesno("New", "Clear current workflow?"):
+            return
+        self.workflow = Workflow()
+        self.start_url_var.set("")
+        self.output_filename_var.set("scraped_data")
+        self.output_dir_var.set(os.getcwd())
+        self.output_format_var.set("xlsx")
+        self.browser_type_var.set("chrome")
+        self.browser_mode_var.set("headless")
+        self.timeout_var.set(5)
+        self.deduplicate_var.set(True)
+        self._refresh_canvas()
+        self._clear_config_panel()
+
+    def _save_workflow(self):
+        p = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Workflow JSON", "*.json")])
+        if not p:
+            return
+        self.workflow.meta["start_url"] = self.start_url_var.get().strip()
+        self.workflow.meta["output_filename"] = self.output_filename_var.get().strip()
+        self.workflow.meta["output_dir"] = self.output_dir_var.get().strip()
+        self.workflow.meta["output_format"] = self.output_format_var.get().strip()
+        self.workflow.meta["browser_type"] = self.browser_type_var.get().strip()
+        self.workflow.meta["browser_mode"] = self.browser_mode_var.get().strip()
+        self.workflow.meta["page_ready_timeout"] = int(self.timeout_var.get())
+        self.workflow.meta["deduplicate_data"] = bool(self.deduplicate_var.get())
+        
+        try:
+            self.workflow.save_to_file(p)
+            messagebox.showinfo("Saved", f"Workflow saved to {p}")
+        except Exception as e:
+            messagebox.showerror("Save error", str(e))
+
+    def _load_workflow(self):
+        p = filedialog.askopenfilename(filetypes=[("Workflow JSON", "*.json")])
+        if not p:
+            return
+        try:
+            wf = Workflow()
+            wf.load_from_file(p)
+            self.workflow = wf
+            
+            self.start_url_var.set(self.workflow.meta.get("start_url", ""))
+            self.output_filename_var.set(self.workflow.meta.get("output_filename", "scraped_data"))
+            self.output_dir_var.set(self.workflow.meta.get("output_dir", os.getcwd()))
+            self.output_format_var.set(self.workflow.meta.get("output_format", "xlsx"))
+            self.browser_type_var.set(self.workflow.meta.get("browser_type", "chrome"))
+            self.browser_mode_var.set(self.workflow.meta.get("browser_mode", "headless"))
+            self.timeout_var.set(self.workflow.meta.get("page_ready_timeout", 5))
+            self.deduplicate_var.set(self.workflow.meta.get("deduplicate_data", True))
+            
+            # --- Migration Logic for older save files ---
+            for action in self.workflow.actions:
+                if action.get("type") == "Loop Click":
+                    if "child_index" in action:
+                        idx = action.get("child_index")
+                        action["child_indices"] = [idx] if idx is not None else []
+                        action.pop("child_index", None)
+                    if "button_container" not in action:
+                        action["button_container"] = make_html_structure_default("")
+                
+                if action.get("type") == "Extract HTML Data":
+                    if "data_element_unique" in action:
+                        action.pop("data_element_unique", None)
+                    if "range_start" in action:
+                        action["container_range_start"] = action.pop("range_start")
+                    if "range_end" in action:
+                        action["container_range_end"] = action.pop("range_end")
+                    
+                    for f in action.get("fields", []):
+                        f.setdefault("index", 0)
+                        f.setdefault("regex_patterns", [])
+                        f.setdefault("relative_start", make_html_structure_default(""))
+                        f.setdefault("relative_end", make_html_structure_default(""))
+                        # --- Add new data identification keys ---
+                        f.setdefault("data_line_index", -1)
+                        f.setdefault("data_relative_start", make_html_structure_default(""))
+                        f.setdefault("data_relative_end", make_html_structure_default(""))
+                        f.setdefault("data_extraction_regex", [])
+            
+            self._refresh_canvas()
+            self._clear_config_panel()
+            messagebox.showinfo("Loaded", f"Loaded and migrated workflow from {p}")
+        except Exception as e:
+            messagebox.showerror("Load error", str(e))
+
+    # ---------- Execution ----------
+    def _run_workflow_threaded(self):
+        self.workflow.meta["start_url"] = self.start_url_var.get().strip()
+        self.workflow.meta["output_filename"] = self.output_filename_var.get().strip()
+        self.workflow.meta["output_dir"] = self.output_dir_var.get().strip()
+        self.workflow.meta["output_format"] = self.output_format_var.get().strip()
+        self.workflow.meta["browser_type"] = self.browser_type_var.get().strip()
+        self.workflow.meta["browser_mode"] = self.browser_mode_var.get().strip()
+        self.workflow.meta["page_ready_timeout"] = int(self.timeout_var.get())
+        self.workflow.meta["deduplicate_data"] = bool(self.deduplicate_var.get())
+        if not self.workflow.meta.get("start_url"):
+            messagebox.showerror("Missing URL", "Please provide a Start URL before running.")
+            return
+        t = threading.Thread(target=self._run_workflow)
+        t.daemon = True
+        t.start()
+
+    def _run_workflow(self):
+        engine = ScraperEngine(self.workflow, status_callback=self._set_status)
+        self.last_engine = engine
+        try:
+            self._set_status("Starting...")
+            engine.run()
+            self._set_status("Finished")
+            
+            num_records = len(engine.data_records)
+            if num_records > 0:
+                messagebox.showinfo("Done", f"Workflow execution completed.\n\n✅ Extracted {num_records} records successfully.\n\nClick 'View Execution Log' to see details.")
+            else:
+                messagebox.showwarning("Done", f"Workflow execution completed.\n\n⚠️ No data was extracted (0 records).\n\nClick 'View Execution Log' to see what went wrong.")
+        except Exception as e:
+            messagebox.showerror("Run error", str(e))
+            self._set_status(f"Error: {e}")
+        finally:
+            self._set_status("Ready")
+
+    def _view_execution_log(self):
+        """Display the execution log in a popup window"""
+        if not self.last_engine:
+            messagebox.showinfo("No Log", "Run a workflow first to generate an execution log.")
+            return
+        
+        log_window = tk.Toplevel(self)
+        log_window.title("Execution Log")
+        log_window.geometry("800x600")
+        
+        text_frame = ttk.Frame(log_window)
+        text_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        
+        log_text = tk.Text(text_frame, wrap=tk.WORD, font=("Consolas", 9))
+        log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        
+        scrollbar = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=log_text.yview)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        log_text.configure(yscrollcommand=scrollbar.set)
+        
+        num_records = len(self.last_engine.data_records)
+        log_text.insert("1.0", f"=== EXECUTION LOG ===\n")
+        log_text.insert("end", f"Total Records Extracted: {num_records}\n")
+        log_text.insert("end", f"="*50 + "\n\n")
+        
+        for msg in self.last_engine.execution_log:
+            log_text.insert("end", msg + "\n")
+        
+        log_text.configure(state="disabled")
+        
+        ttk.Button(log_window, text="Close", command=log_window.destroy).pack(pady=8)
+
+    def _set_status(self, s):
+        self.status_var.set(s)
+
+# ---------- Custom styles ----------
+def setup_styles(root):
+    style = ttk.Style(root)
+    style.configure("Child.TFrame", background="#f0f8ff", bordercolor="#3b82f6")
+
+# ---------- Main ----------
+if __name__ == "__main__":
+    app = App()
+    setup_styles(app)
+    app.mainloop()
